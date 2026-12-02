@@ -1,16 +1,59 @@
-# React + Vite
+# Media Space
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+A Ghanaian billboard marketplace by **MindsEYE Cr8tive Limited** — advertisers search billboard inventory across Accra, Kumasi, Tema, Takoradi, and Cape Coast, compare spaces, book them, and pay securely. Billboard owners list their boards, set pricing, capture GPS locations, and get paid via Paystack.
 
-Currently, two official plugins are available:
+## Features
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **Marketplace** — search/filter by city, area, board type, and price; compare up to 3 boards; real billboard photography
+- **Owner accounts** — register, accept Terms & Owner Agreement, list boards (GH₵50 fee + commission via Paystack), manage bookings, configure payout subaccounts
+- **Advertiser accounts** — send inquiries, request bookings with date selection, pay via Paystack
+- **Commission model** — 15% platform commission auto-split on every rental via Paystack subaccounts; listing fee commission on publish
+- **GPS locations** — owners capture exact board coordinates; advertisers see embedded maps + directions
+- **Admin console** — platform stats, user management, board moderation, bookings, payments, revenue reporting
+- **API docs** — OpenAPI spec + Swagger UI at `/api/docs`
 
-## React Compiler
+## Tech stack
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+- **Frontend:** React 19, Vite, plain CSS
+- **Backend:** Node.js, Express, SQLite (`node:sqlite` — zero native deps)
+- **Auth:** bcrypt + JWT
+- **Payments:** Paystack (cards + MTN MoMo, Vodafone Cash, AirtelTGo; mock mode without keys)
 
-## Expanding the Oxlint configuration
+## Getting started
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+```bash
+npm install
+
+# terminal 1 — API + DB on :4000
+npm run server
+
+# terminal 2 — frontend dev server on :5173
+npm run dev
+```
+
+Production: `npm run build` then `node server/index.js` serves everything on `:4000`.
+
+## Configuration
+
+Copy `.env.example` to `.env`:
+
+```env
+PAYSTACK_SECRET_KEY=sk_test_xxx   # omit for mock payment mode
+PUBLIC_URL=https://your-app-url
+LISTING_FEE_GHS=50
+LISTING_FEE_COMMISSION_PERCENT=10
+COMMISSION_PERCENT=15
+JWT_SECRET=long-random-string
+```
+
+Demo logins: `demo@mediaspace.gh / password123` (owner) · `advertiser@mediaspace.gh / advertiser123` · `admin@mediaspace.gh / admin123`
+
+## API
+
+- `GET /api/boards` — public listings (city/area/type/maxPrice/q/sort filters)
+- `POST /api/auth/register|login`, `GET /api/auth/me`, `POST /api/auth/accept-terms`
+- `GET/POST /api/boards`, `PATCH/DELETE /api/boards/:id` (owner)
+- `GET/POST /api/bookings`, `PATCH /api/bookings/:id`, `POST /api/bookings/:id/pay`
+- `POST /api/payments/initialize-listing`, `GET /api/payments/verify/:reference`, `POST /api/payments/webhook`, `POST /api/payments/subaccount`
+- `GET /api/admin/*` — stats, users, boards, bookings, transactions, inquiries (admin only)
+- `GET /api/docs` — Swagger UI · `GET /api/openapi.json` — spec
