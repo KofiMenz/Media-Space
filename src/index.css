@@ -1,0 +1,29 @@
+:root {
+  font-family: 'Lato', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+h1, h2, h3, h4 {
+  font-family: 'Varela', 'Segoe UI', system-ui, sans-serif;
+  color: var(--ink, #101828);
+}
+
+.brand-text strong,
+.card-title,
+.modal-body h2,
+.modal-compare h2,
+.compare-name {
+  font-family: 'Varela', 'Segoe UI', system-ui, sans-serif;
+}
+
+#root {
+  min-height: 100vh;
+}
