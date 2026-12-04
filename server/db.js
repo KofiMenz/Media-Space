@@ -1,3 +1,5 @@
+try { process.loadEnvFile?.(); } catch { /* no .env */ }
+
 import { DatabaseSync } from 'node:sqlite';
 import { SEED_BILLBOARDS, AREA_COORDS } from '../src/data/billboards.js';
 import bcrypt from 'bcryptjs';
