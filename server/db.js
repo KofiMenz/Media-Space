@@ -1,6 +1,5 @@
 try { process.loadEnvFile?.(); } catch { /* no .env */ }
 
-import { DatabaseSync } from 'node:sqlite';
 import { SEED_BILLBOARDS, AREA_COORDS } from '../src/data/billboards.js';
 import bcrypt from 'bcryptjs';
 import path from 'node:path';
@@ -31,6 +30,8 @@ if (USE_PG) {
     types: { int8: (x) => Number(x) },
   });
 } else {
+  // Lazy import: node:sqlite needs Node >=22.5 — Postgres deployments skip it entirely
+  const { DatabaseSync } = await import('node:sqlite');
   lite = new DatabaseSync(DB_PATH);
 }
 
