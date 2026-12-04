@@ -50,13 +50,13 @@ function publicUser(u) {
 }
 // Owners (non-admin) must accept the Terms & Owner Agreement before using owner features
 const needsTerms = (u) => u.role === 'owner' && !u.is_admin && !u.terms_accepted_at;
-function auth(req, res, next) {
+async function auth(req, res, next) {
   const h = req.headers.authorization || '';
   const token = h.startsWith('Bearer ') ? h.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Authentication required' });
   try {
     const claims = jwt.verify(token, JWT_SECRET);
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(claims.uid);
+    const user = await db.get('SELECT * FROM users WHERE id = ?', claims.uid);
     if (!user) return res.status(401).json({ error: 'User not found' });
     if (!user.is_active) return res.status(403).json({ error: 'Account suspended' });
     req.user = { ...user, uid: user.id };
@@ -74,8 +74,9 @@ const requireAdmin = (req, res, next) =>
   req.user?.is_admin ? next() : res.status(403).json({ error: 'Admin access required' });
 
 // ---------- Auth routes ----------
-app.post('/api/auth/register', (req, res) => {
-  const { name, email, password, role, company, phone } = req.body || {};
+app.post('/api/auth/register', async (req, res) => {
+  const { name, password, role, company, phone } = req.body || {};
+  const email = String(req.body?.email || '').trim().toLowerCase();
   if (!name || !email || !password) return res.status(400).json({ error: 'Name, email and password are required' });
   if (!['advertiser', 'owner'].includes(role)) return res.status(400).json({ error: 'Role must be advertiser or owner' });
   if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
@@ -83,20 +84,19 @@ app.post('/api/auth/register', (req, res) => {
   if (role === 'owner' && req.body.acceptTerms !== true) {
     return res.status(400).json({ error: 'Billboard owners must accept the Terms & Conditions and Owner Agreement' });
   }
-  const exists = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  const exists = await db.get('SELECT id FROM users WHERE email = ?', email);
   if (exists) return res.status(409).json({ error: 'An account with this email already exists' });
   const hash = bcrypt.hashSync(password, 10);
-  const info = db.prepare(
-    'INSERT INTO users (name, email, password_hash, role, company, phone, terms_accepted_at) VALUES (?,?,?,?,?,?,?)'
-  ).run(name, email, hash, role, role === 'owner' ? company : null, phone || null,
+  const info = await db.run('INSERT INTO users (name, email, password_hash, role, company, phone, terms_accepted_at) VALUES (?,?,?,?,?,?,?)', name, email, hash, role, role === 'owner' ? company : null, phone || null,
     role === 'owner' ? new Date().toISOString() : null);
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
+  const user = await db.get('SELECT * FROM users WHERE id = ?', info.lastInsertRowid);
   res.status(201).json({ token: sign(user), user: publicUser(user) });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body || {};
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email || '');
+app.post('/api/auth/login', async (req, res) => {
+  const { password } = req.body || {};
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const user = await db.get('SELECT * FROM users WHERE email = ?', email);
   if (!user || !bcrypt.compareSync(password || '', user.password_hash)) {
     return res.status(401).json({ error: 'Invalid email or password' });
   }
@@ -104,15 +104,14 @@ app.post('/api/auth/login', (req, res) => {
   res.json({ token: sign(user), user: publicUser(user) });
 });
 
-app.post('/api/auth/accept-terms', auth, (req, res) => {
-  db.prepare(`UPDATE users SET terms_accepted_at = COALESCE(terms_accepted_at, datetime('now')) WHERE id = ?`)
-    .run(req.user.id);
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+app.post('/api/auth/accept-terms', auth, async (req, res) => {
+  await db.run(`UPDATE users SET terms_accepted_at = COALESCE(terms_accepted_at, datetime('now')) WHERE id = ?`, req.user.id);
+  const user = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
   res.json({ user: publicUser(user) });
 });
 
-app.get('/api/auth/me', auth, (req, res) => {
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.uid);
+app.get('/api/auth/me', auth, async (req, res) => {
+  const user = await db.get('SELECT * FROM users WHERE id = ?', req.user.uid);
   if (!user) return res.status(404).json({ error: 'User not found' });
   res.json({ user: publicUser(user) });
 });
@@ -123,7 +122,7 @@ const boardSelect = `
   FROM boards b JOIN users u ON u.id = b.owner_id
 `;
 
-app.get('/api/boards', (req, res) => {
+app.get('/api/boards', async (req, res) => {
   const { city, area, type, maxPrice, q, sort } = req.query;
   const where = [`b.status = 'active'`];
   const params = [];
@@ -141,15 +140,15 @@ app.get('/api/boards', (req, res) => {
     'impressions': 'b.impressions DESC', 'area': 'b.city ASC, b.area ASC',
   }[sort] || 'b.featured DESC, b.created_at DESC';
   const sql = `${boardSelect} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ${order}`;
-  res.json({ boards: db.prepare(sql).all(...params) });
+  res.json({ boards: await db.all(sql, ...params) });
 });
 
-app.get('/api/boards/mine', auth, requireOwner, (req, res) => {
-  res.json({ boards: db.prepare(`${boardSelect} WHERE b.owner_id = ? ORDER BY b.created_at DESC`).all(req.user.uid) });
+app.get('/api/boards/mine', auth, requireOwner, async (req, res) => {
+  res.json({ boards: await db.all(`${boardSelect} WHERE b.owner_id = ? ORDER BY b.created_at DESC`, req.user.uid) });
 });
 
-app.get('/api/boards/:id', (req, res) => {
-  const board = db.prepare(`${boardSelect} WHERE b.id = ?`).get(req.params.id);
+app.get('/api/boards/:id', async (req, res) => {
+  const board = await db.get(`${boardSelect} WHERE b.id = ?`, req.params.id);
   if (!board) return res.status(404).json({ error: 'Board not found' });
   res.json({ board });
 });
@@ -161,91 +160,89 @@ function readBoard(body) {
   return b;
 }
 
-function insertBoard(ownerId, b, status) {
+async function insertBoard(ownerId, b, status) {
   const cols = ['owner_id', ...Object.keys(b), 'status'];
   const vals = [ownerId, ...Object.values(b), status];
-  const info = db.prepare(`INSERT INTO boards (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...vals);
-  return db.prepare(`${boardSelect} WHERE b.id = ?`).get(info.lastInsertRowid);
+  const info = await db.run(`INSERT INTO boards (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...vals);
+  return await db.get(`${boardSelect} WHERE b.id = ?`, info.lastInsertRowid);
 }
 
-app.post('/api/boards', auth, requireOwner, (req, res) => {
+app.post('/api/boards', auth, requireOwner, async (req, res) => {
   const b = readBoard(req.body || {});
   const required = ['company','contact_name','phone','email','city','area','type','size','price'];
   for (const f of required) if (!b[f]) return res.status(400).json({ error: `Missing field: ${f}` });
-  const board = insertBoard(req.user.uid, b, 'pending_payment');
+  const board = await insertBoard(req.user.uid, b, 'pending_payment');
   res.status(201).json({ board });
 });
 
-app.patch('/api/boards/:id', auth, requireOwner, (req, res) => {
-  const existing = db.prepare('SELECT * FROM boards WHERE id = ?').get(req.params.id);
+app.patch('/api/boards/:id', auth, requireOwner, async (req, res) => {
+  const existing = await db.get('SELECT * FROM boards WHERE id = ?', req.params.id);
   if (!existing) return res.status(404).json({ error: 'Board not found' });
   if (existing.owner_id !== req.user.uid) return res.status(403).json({ error: 'You can only edit your own boards' });
   const b = readBoard(req.body || {});
   const keys = Object.keys(b);
   if (!keys.length) return res.status(400).json({ error: 'Nothing to update' });
   const sets = keys.map((k) => `${k} = ?`).join(', ');
-  db.prepare(`UPDATE boards SET ${sets}, updated_at = datetime('now') WHERE id = ?`).run(...Object.values(b), existing.id);
-  const board = db.prepare(`${boardSelect} WHERE b.id = ?`).get(existing.id);
+  await db.run(`UPDATE boards SET ${sets}, updated_at = datetime('now') WHERE id = ?`, ...Object.values(b), existing.id);
+  const board = await db.get(`${boardSelect} WHERE b.id = ?`, existing.id);
   res.json({ board });
 });
 
-app.delete('/api/boards/:id', auth, requireOwner, (req, res) => {
-  const existing = db.prepare('SELECT * FROM boards WHERE id = ?').get(req.params.id);
+app.delete('/api/boards/:id', auth, requireOwner, async (req, res) => {
+  const existing = await db.get('SELECT * FROM boards WHERE id = ?', req.params.id);
   if (!existing) return res.status(404).json({ error: 'Board not found' });
   if (existing.owner_id !== req.user.uid) return res.status(403).json({ error: 'You can only delete your own boards' });
-  db.prepare('DELETE FROM boards WHERE id = ?').run(existing.id);
+  await db.run('DELETE FROM boards WHERE id = ?', existing.id);
   res.json({ ok: true });
 });
 
 // ---------- Inquiries ----------
-app.post('/api/inquiries', auth, (req, res) => {
+app.post('/api/inquiries', auth, async (req, res) => {
   const { boardId, name, email, phone, message } = req.body || {};
   if (!boardId || !name || !email || !message) {
     return res.status(400).json({ error: 'boardId, name, email and message are required' });
   }
-  const board = db.prepare('SELECT id FROM boards WHERE id = ?').get(boardId);
+  const board = await db.get('SELECT id FROM boards WHERE id = ?', boardId);
   if (!board) return res.status(404).json({ error: 'Board not found' });
-  const info = db.prepare(
-    'INSERT INTO inquiries (board_id, advertiser_id, name, email, phone, message) VALUES (?,?,?,?,?,?)'
-  ).run(boardId, req.user.uid, name, email, phone || null, message);
+  const info = await db.run('INSERT INTO inquiries (board_id, advertiser_id, name, email, phone, message) VALUES (?,?,?,?,?,?)', boardId, req.user.uid, name, email, phone || null, message);
   res.status(201).json({ id: info.lastInsertRowid });
 });
 
-app.get('/api/inquiries/mine', auth, requireOwner, (req, res) => {
-  const rows = db.prepare(`
+app.get('/api/inquiries/mine', auth, requireOwner, async (req, res) => {
+  const rows = await db.all(`
     SELECT i.*, b.company AS board_company, b.area, b.city, b.size
     FROM inquiries i JOIN boards b ON b.id = i.board_id
     WHERE b.owner_id = ?
     ORDER BY CASE i.status WHEN 'new' THEN 0 ELSE 1 END, i.created_at DESC
-  `).all(req.user.uid);
+  `, req.user.uid);
   res.json({ inquiries: rows });
 });
 
-app.get('/api/inquiries/sent', auth, (req, res) => {
-  const rows = db.prepare(`
+app.get('/api/inquiries/sent', auth, async (req, res) => {
+  const rows = await db.all(`
     SELECT i.*, b.company AS board_company, b.area, b.city, b.size
     FROM inquiries i JOIN boards b ON b.id = i.board_id
     WHERE i.advertiser_id = ?
     ORDER BY i.created_at DESC
-  `).all(req.user.uid);
+  `, req.user.uid);
   res.json({ inquiries: rows });
 });
 
-app.patch('/api/inquiries/:id/status', auth, requireOwner, (req, res) => {
+app.patch('/api/inquiries/:id/status', auth, requireOwner, async (req, res) => {
   const { status } = req.body || {};
   if (!['new', 'read', 'archived'].includes(status)) return res.status(400).json({ error: 'Invalid status' });
-  const inq = db.prepare(`
+  const inq = await db.get(`
     SELECT i.id FROM inquiries i JOIN boards b ON b.id = i.board_id
     WHERE i.id = ? AND b.owner_id = ?
-  `).get(req.params.id, req.user.uid);
+  `, req.params.id, req.user.uid);
   if (!inq) return res.status(404).json({ error: 'Inquiry not found' });
-  db.prepare('UPDATE inquiries SET status = ? WHERE id = ?').run(status, req.params.id);
+  await db.run('UPDATE inquiries SET status = ? WHERE id = ?', status, req.params.id);
   res.json({ ok: true });
 });
 
 // ---------- Payments (Paystack) ----------
 async function settlePayment(reference, channel) {
-  const pay = db.prepare('SELECT * FROM payments WHERE reference = ?').get(reference);
+  const pay = await db.get('SELECT * FROM payments WHERE reference = ?', reference);
   if (!pay || pay.status === 'paid') return;
   if (PAYSTACK_SECRET) {
     try {
@@ -256,16 +253,15 @@ async function settlePayment(reference, channel) {
       if (vd.data?.status !== 'success') return;
     } catch { return; }
   }
-  db.prepare(`UPDATE payments SET status='paid', channel=COALESCE(?, channel), paid_at=datetime('now') WHERE id=?`)
-    .run(channel || null, pay.id);
-  db.prepare(`UPDATE boards SET status='active', updated_at=datetime('now') WHERE id=?`).run(pay.board_id);
+  await db.run(`UPDATE payments SET status='paid', channel=COALESCE(?, channel), paid_at=datetime('now') WHERE id=?`, channel || null, pay.id);
+  await db.run(`UPDATE boards SET status='active', updated_at=datetime('now') WHERE id=?`, pay.board_id);
 }
 
 // Pay-first listing flow: payment is collected BEFORE the board record exists.
 // On successful settlement the board is created (status 'active') and a payments
 // row is written for revenue/transaction reporting.
 async function settleListingPayment(reference, channel) {
-  const intent = db.prepare('SELECT * FROM listing_intents WHERE reference = ?').get(reference);
+  const intent = await db.get('SELECT * FROM listing_intents WHERE reference = ?', reference);
   if (!intent || intent.status === 'paid') return;
   if (PAYSTACK_SECRET) {
     try {
@@ -277,14 +273,12 @@ async function settleListingPayment(reference, channel) {
     } catch { return; }
   }
   const payload = JSON.parse(intent.payload);
-  const board = insertBoard(intent.owner_id, payload, 'active');
-  db.prepare('INSERT INTO payments (reference, board_id, owner_id, email, amount, fee_amount, commission_amount, status, channel, paid_at) VALUES (?,?,?,?,?,?,?,?,?,datetime(\'now\'))')
-    .run(reference, board.id, intent.owner_id, intent.email, intent.amount, intent.fee_amount, intent.commission_amount, 'paid', channel || null);
-  db.prepare(`UPDATE listing_intents SET status='paid', board_id=?, channel=COALESCE(?, channel), paid_at=datetime('now') WHERE id=?`)
-    .run(board.id, channel || null, intent.id);
+  const board = await insertBoard(intent.owner_id, payload, 'active');
+  await db.run('INSERT INTO payments (reference, board_id, owner_id, email, amount, fee_amount, commission_amount, status, channel, paid_at) VALUES (?,?,?,?,?,?,?,?,?,datetime(\'now\'))', reference, board.id, intent.owner_id, intent.email, intent.amount, intent.fee_amount, intent.commission_amount, 'paid', channel || null);
+  await db.run(`UPDATE listing_intents SET status='paid', board_id=?, channel=COALESCE(?, channel), paid_at=datetime('now') WHERE id=?`, board.id, channel || null, intent.id);
 }
 
-app.get('/api/config', (req, res) => {
+app.get('/api/config', async (req, res) => {
   res.json({
     listingFeeGhs: LISTING_FEE_GHS,
     listingFeeTotalGhs: listingFeeTotalGhs(),
@@ -307,20 +301,20 @@ function datesOverlap(startA, endA, startB, endB) {
   return startA <= endB && endA >= startB;
 }
 
-app.get('/api/boards/:id/availability', (req, res) => {
+app.get('/api/boards/:id/availability', async (req, res) => {
   const { start, end } = req.query;
   if (!start || !end) return res.status(400).json({ error: 'start and end dates required' });
-  const conflicts = db.prepare(`
+  const conflicts = await db.all(`
     SELECT id FROM bookings
     WHERE board_id = ? AND status IN ('pending','approved','paid')
       AND start_date <= ? AND end_date >= ?
-  `).all(req.params.id, end, start);
+  `, req.params.id, end, start);
   res.json({ available: conflicts.length === 0, conflicts: conflicts.length });
 });
 
-app.post('/api/bookings', auth, (req, res) => {
+app.post('/api/bookings', auth, async (req, res) => {
   const { boardId, startDate, endDate } = req.body || {};
-  const board = db.prepare(`SELECT * FROM boards WHERE id = ? AND status = 'active'`).get(boardId);
+  const board = await db.get(`SELECT * FROM boards WHERE id = ? AND status = 'active'`, boardId);
   if (!board) return res.status(404).json({ error: 'Board not found or not active' });
   const start = new Date(startDate), end = new Date(endDate);
   if (isNaN(start) || isNaN(end) || end <= start) return res.status(400).json({ error: 'Invalid date range' });
@@ -328,47 +322,47 @@ app.post('/api/bookings', auth, (req, res) => {
   const months = Math.max(0.5, Math.round((days / 30) * 10) / 10);
   const amount = Math.round(board.price * 100 * months); // pesewas
 
-  const conflict = db.prepare(`
+  const conflict = await db.get(`
     SELECT id FROM bookings
     WHERE board_id = ? AND status IN ('pending','approved','paid')
       AND start_date <= ? AND end_date >= ?
-  `).get(board.id, endDate, startDate);
+  `, board.id, endDate, startDate);
   if (conflict) return res.status(409).json({ error: 'Those dates are already booked' });
 
-  const info = db.prepare(`
+  const info = await db.run(`
     INSERT INTO bookings (board_id, advertiser_id, start_date, end_date, months, amount, commission_percent)
     VALUES (?,?,?,?,?,?,?)
-  `).run(board.id, req.user.uid, startDate, endDate, months, amount, COMMISSION_PERCENT);
-  const booking = db.prepare(`${bookingSelect} WHERE bk.id = ?`).get(info.lastInsertRowid);
+  `, board.id, req.user.uid, startDate, endDate, months, amount, COMMISSION_PERCENT);
+  const booking = await db.get(`${bookingSelect} WHERE bk.id = ?`, info.lastInsertRowid);
   res.status(201).json({ booking });
 });
 
-app.get('/api/bookings/mine', auth, (req, res) => {
-  res.json({ bookings: db.prepare(`${bookingSelect} WHERE bk.advertiser_id = ? ORDER BY bk.created_at DESC`).all(req.user.uid) });
+app.get('/api/bookings/mine', auth, async (req, res) => {
+  res.json({ bookings: await db.all(`${bookingSelect} WHERE bk.advertiser_id = ? ORDER BY bk.created_at DESC`, req.user.uid) });
 });
 
-app.get('/api/bookings/owner', auth, requireOwner, (req, res) => {
-  res.json({ bookings: db.prepare(`
+app.get('/api/bookings/owner', auth, requireOwner, async (req, res) => {
+  res.json({ bookings: await db.all(`
     ${bookingSelect} WHERE b.owner_id = ? ORDER BY bk.created_at DESC
-  `).all(req.user.uid) });
+  `, req.user.uid) });
 });
 
-app.patch('/api/bookings/:id', auth, (req, res) => {
+app.patch('/api/bookings/:id', auth, async (req, res) => {
   const { action } = req.body || {};
-  const booking = db.prepare(`
+  const booking = await db.get(`
     SELECT bk.*, b.owner_id FROM bookings bk JOIN boards b ON b.id = bk.board_id WHERE bk.id = ?
-  `).get(req.params.id);
+  `, req.params.id);
   if (!booking) return res.status(404).json({ error: 'Booking not found' });
   if (booking.owner_id !== req.user.uid) return res.status(403).json({ error: 'Not your booking request' });
   if (booking.status !== 'pending') return res.status(400).json({ error: `Booking is already ${booking.status}` });
   const status = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : null;
   if (!status) return res.status(400).json({ error: 'action must be approve or reject' });
-  db.prepare(`UPDATE bookings SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, booking.id);
-  res.json({ booking: db.prepare(`${bookingSelect} WHERE bk.id = ?`).get(booking.id) });
+  await db.run(`UPDATE bookings SET status = ?, updated_at = datetime('now') WHERE id = ?`, status, booking.id);
+  res.json({ booking: await db.get(`${bookingSelect} WHERE bk.id = ?`, booking.id) });
 });
 
 async function settleBookingPayment(reference, channel) {
-  const pay = db.prepare('SELECT * FROM booking_payments WHERE reference = ?').get(reference);
+  const pay = await db.get('SELECT * FROM booking_payments WHERE reference = ?', reference);
   if (!pay || pay.status === 'paid') return;
   if (PAYSTACK_SECRET) {
     try {
@@ -379,29 +373,27 @@ async function settleBookingPayment(reference, channel) {
       if (vd.data?.status !== 'success') return;
     } catch { return; }
   }
-  db.prepare(`UPDATE booking_payments SET status='paid', channel=COALESCE(?, channel), paid_at=datetime('now') WHERE id=?`)
-    .run(channel || null, pay.id);
-  db.prepare(`UPDATE bookings SET status='paid', updated_at=datetime('now') WHERE id=?`).run(pay.booking_id);
+  await db.run(`UPDATE booking_payments SET status='paid', channel=COALESCE(?, channel), paid_at=datetime('now') WHERE id=?`, channel || null, pay.id);
+  await db.run(`UPDATE bookings SET status='paid', updated_at=datetime('now') WHERE id=?`, pay.booking_id);
 }
 
 app.post('/api/bookings/:id/pay', auth, async (req, res) => {
-  const booking = db.prepare(`
+  const booking = await db.get(`
     SELECT bk.*, b.owner_id AS board_owner FROM bookings bk JOIN boards b ON b.id = bk.board_id WHERE bk.id = ?
-  `).get(req.params.id);
+  `, req.params.id);
   if (!booking) return res.status(404).json({ error: 'Booking not found' });
   if (booking.advertiser_id !== req.user.uid) return res.status(403).json({ error: 'Not your booking' });
   if (booking.status !== 'approved') return res.status(400).json({ error: 'Booking must be approved before payment' });
 
-  const existing = db.prepare(`SELECT * FROM booking_payments WHERE booking_id = ? AND status = 'pending'`).get(booking.id);
+  const existing = await db.get(`SELECT * FROM booking_payments WHERE booking_id = ? AND status = 'pending'`, booking.id);
   if (existing) return res.json({ reference: existing.reference, mock: !PAYSTACK_SECRET });
 
-  const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(booking.board_owner);
-  const payer = db.prepare('SELECT email FROM users WHERE id = ?').get(req.user.uid);
+  const owner = await db.get('SELECT * FROM users WHERE id = ?', booking.board_owner);
+  const payer = await db.get('SELECT email FROM users WHERE id = ?', req.user.uid);
 
   if (!PAYSTACK_SECRET) {
     const reference = `MSB-${booking.id}-${Date.now().toString(36).toUpperCase()}`;
-    db.prepare('INSERT INTO booking_payments (reference, booking_id, payer_id, email, amount) VALUES (?,?,?,?,?)')
-      .run(reference, booking.id, req.user.uid, payer.email, booking.amount);
+    await db.run('INSERT INTO booking_payments (reference, booking_id, payer_id, email, amount) VALUES (?,?,?,?,?)', reference, booking.id, req.user.uid, payer.email, booking.amount);
     return res.json({ reference, mock: true });
   }
 
@@ -425,16 +417,15 @@ app.post('/api/bookings/:id/pay', auth, async (req, res) => {
   }).then((r) => r.json());
 
   if (!init.status) return res.status(502).json({ error: init.message || 'Paystack initialization failed' });
-  db.prepare('INSERT INTO booking_payments (reference, booking_id, payer_id, email, amount) VALUES (?,?,?,?,?)')
-    .run(init.data.reference, booking.id, req.user.uid, payer.email, booking.amount);
+  await db.run('INSERT INTO booking_payments (reference, booking_id, payer_id, email, amount) VALUES (?,?,?,?,?)', init.data.reference, booking.id, req.user.uid, payer.email, booking.amount);
   res.json({ reference: init.data.reference, authorizationUrl: init.data.authorization_url, mock: false });
 });
 
 app.get('/api/bookings/payments/verify/:reference', auth, async (req, res) => {
-  const pay = db.prepare(`
+  const pay = await db.get(`
     SELECT bp.*, bk.advertiser_id FROM booking_payments bp JOIN bookings bk ON bk.id = bp.booking_id
     WHERE bp.reference = ?
-  `).get(req.params.reference);
+  `, req.params.reference);
   if (!pay) return res.status(404).json({ error: 'Payment not found' });
   if (pay.payer_id !== req.user.uid && pay.advertiser_id !== req.user.uid) {
     return res.status(403).json({ error: 'Not your payment' });
@@ -459,11 +450,11 @@ app.get('/api/bookings/payments/verify/:reference', auth, async (req, res) => {
 app.post('/api/payments/subaccount', auth, requireOwner, async (req, res) => {
   const { bankCode, accountNumber } = req.body || {};
   if (!bankCode || !accountNumber) return res.status(400).json({ error: 'Bank code and account number required' });
-  const me = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.uid);
+  const me = await db.get('SELECT * FROM users WHERE id = ?', req.user.uid);
 
   if (!PAYSTACK_SECRET) {
     const code = `MSACCT-${me.id}-${Date.now().toString(36).toUpperCase()}`;
-    db.prepare('UPDATE users SET subaccount_code = ? WHERE id = ?').run(code, me.id);
+    await db.run('UPDATE users SET subaccount_code = ? WHERE id = ?', code, me.id);
     return res.json({ subaccountCode: code, mock: true });
   }
 
@@ -479,18 +470,18 @@ app.post('/api/payments/subaccount', auth, requireOwner, async (req, res) => {
   }).then((r) => r.json());
 
   if (!sa.status) return res.status(502).json({ error: sa.message || 'Subaccount creation failed' });
-  db.prepare('UPDATE users SET subaccount_code = ? WHERE id = ?').run(sa.data.subaccount_code, me.id);
+  await db.run('UPDATE users SET subaccount_code = ? WHERE id = ?', sa.data.subaccount_code, me.id);
   res.json({ subaccountCode: sa.data.subaccount_code });
 });
 
 app.post('/api/payments/initialize', auth, requireOwner, async (req, res) => {
   const { boardId } = req.body || {};
-  const board = db.prepare('SELECT * FROM boards WHERE id = ?').get(boardId);
+  const board = await db.get('SELECT * FROM boards WHERE id = ?', boardId);
   if (!board) return res.status(404).json({ error: 'Board not found' });
   if (board.owner_id !== req.user.uid) return res.status(403).json({ error: 'Not your board' });
   if (board.status === 'active') return res.status(400).json({ error: 'Board is already active' });
 
-  const existing = db.prepare(`SELECT * FROM payments WHERE board_id = ? AND status = 'pending'`).get(board.id);
+  const existing = await db.get(`SELECT * FROM payments WHERE board_id = ? AND status = 'pending'`, board.id);
   if (existing) {
     return res.json({ reference: existing.reference, mock: !PAYSTACK_SECRET });
   }
@@ -498,13 +489,12 @@ app.post('/api/payments/initialize', auth, requireOwner, async (req, res) => {
   const amount = Math.round(listingFeeTotalGhs() * 100); // pesewas
   const feeAmount = Math.round(LISTING_FEE_GHS * 100);
   const commissionAmount = amount - feeAmount;
-  const email = db.prepare('SELECT email FROM users WHERE id = ?').get(req.user.uid).email;
+  const email = await db.get('SELECT email FROM users WHERE id = ?', req.user.uid).email;
 
   if (!PAYSTACK_SECRET) {
     // Mock mode — no Paystack keys configured
     const reference = `MS-${board.id}-${Date.now().toString(36).toUpperCase()}`;
-    db.prepare('INSERT INTO payments (reference, board_id, owner_id, email, amount, fee_amount, commission_amount) VALUES (?,?,?,?,?,?,?)')
-      .run(reference, board.id, req.user.uid, email, amount, feeAmount, commissionAmount);
+    await db.run('INSERT INTO payments (reference, board_id, owner_id, email, amount, fee_amount, commission_amount) VALUES (?,?,?,?,?,?,?)', reference, board.id, req.user.uid, email, amount, feeAmount, commissionAmount);
     return res.json({ reference, mock: true });
   }
 
@@ -522,8 +512,7 @@ app.post('/api/payments/initialize', auth, requireOwner, async (req, res) => {
 
   if (!init.status) return res.status(502).json({ error: init.message || 'Paystack initialization failed' });
 
-  db.prepare('INSERT INTO payments (reference, board_id, owner_id, email, amount, fee_amount, commission_amount) VALUES (?,?,?,?,?,?,?)')
-    .run(init.data.reference, board.id, req.user.uid, email, amount, feeAmount, commissionAmount);
+  await db.run('INSERT INTO payments (reference, board_id, owner_id, email, amount, fee_amount, commission_amount) VALUES (?,?,?,?,?,?,?)', init.data.reference, board.id, req.user.uid, email, amount, feeAmount, commissionAmount);
   res.json({ reference: init.data.reference, authorizationUrl: init.data.authorization_url, mock: false });
 });
 
@@ -536,16 +525,15 @@ app.post('/api/payments/initialize-listing', auth, requireOwner, async (req, res
 
   const amount = Math.round(listingFeeTotalGhs() * 100);
   const feeAmount = Math.round(LISTING_FEE_GHS * 100);
-  const email = db.prepare('SELECT email FROM users WHERE id = ?').get(req.user.uid).email;
+  const email = await db.get('SELECT email FROM users WHERE id = ?', req.user.uid).email;
   const reference = `MSL-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
 
-  const existing = db.prepare(`SELECT * FROM listing_intents WHERE owner_id = ? AND status = 'pending' ORDER BY id DESC`).get(req.user.uid);
+  const existing = await db.get(`SELECT * FROM listing_intents WHERE owner_id = ? AND status = 'pending' ORDER BY id DESC`, req.user.uid);
   if (existing) {
     return res.json({ reference: existing.reference, mock: !PAYSTACK_SECRET });
   }
 
-  db.prepare('INSERT INTO listing_intents (reference, owner_id, email, amount, fee_amount, commission_amount, payload) VALUES (?,?,?,?,?,?,?)')
-    .run(reference, req.user.uid, email, amount, feeAmount, amount - feeAmount, JSON.stringify(b));
+  await db.run('INSERT INTO listing_intents (reference, owner_id, email, amount, fee_amount, commission_amount, payload) VALUES (?,?,?,?,?,?,?)', reference, req.user.uid, email, amount, feeAmount, amount - feeAmount, JSON.stringify(b));
 
   if (!PAYSTACK_SECRET) {
     return res.json({ reference, mock: true });
@@ -564,23 +552,22 @@ app.post('/api/payments/initialize-listing', auth, requireOwner, async (req, res
   }).then((r) => r.json());
 
   if (!init.status) {
-    db.prepare(`UPDATE listing_intents SET status='failed' WHERE reference = ?`).run(reference);
+    await db.run(`UPDATE listing_intents SET status='failed' WHERE reference = ?`, reference);
     return res.status(502).json({ error: init.message || 'Paystack initialization failed' });
   }
   // Paystack assigns its own reference — keep ours in metadata and update the row
-  db.prepare('UPDATE listing_intents SET reference = ? WHERE reference = ?')
-    .run(init.data.reference, reference);
+  await db.run('UPDATE listing_intents SET reference = ? WHERE reference = ?', init.data.reference, reference);
   res.json({ reference: init.data.reference, authorizationUrl: init.data.authorization_url, mock: false });
 });
 
 app.get('/api/payments/verify/:reference', auth, async (req, res) => {
-  const pay = db.prepare(`
+  const pay = await db.get(`
     SELECT p.*, b.owner_id AS board_owner FROM payments p JOIN boards b ON b.id = p.board_id
     WHERE p.reference = ?
-  `).get(req.params.reference);
+  `, req.params.reference);
   if (!pay) {
     // Pay-first listing intents live outside the payments table until settled
-    const intent = db.prepare('SELECT * FROM listing_intents WHERE reference = ?').get(req.params.reference);
+    const intent = await db.get('SELECT * FROM listing_intents WHERE reference = ?', req.params.reference);
     if (!intent) return res.status(404).json({ error: 'Payment not found' });
     if (intent.owner_id !== req.user.uid) return res.status(403).json({ error: 'Not your payment' });
     if (intent.status === 'paid') return res.json({ status: 'paid', boardId: intent.board_id });
@@ -591,7 +578,7 @@ app.get('/api/payments/verify/:reference', auth, async (req, res) => {
       if (v?.data?.status !== 'success') return res.json({ status: intent.status });
     }
     await settleListingPayment(req.params.reference, 'verify');
-    const done = db.prepare('SELECT board_id FROM listing_intents WHERE reference = ?').get(req.params.reference);
+    const done = await db.get('SELECT board_id FROM listing_intents WHERE reference = ?', req.params.reference);
     return res.json({ status: 'paid', boardId: done.board_id });
   }
   if (pay.owner_id !== req.user.uid && pay.board_owner !== req.user.uid) {
@@ -615,90 +602,86 @@ app.get('/api/payments/verify/:reference', auth, async (req, res) => {
   res.json({ status: 'paid' });
 });
 
-app.get('/api/payments/mine', auth, requireOwner, (req, res) => {
-  res.json({ payments: db.prepare(`
+app.get('/api/payments/mine', auth, requireOwner, async (req, res) => {
+  res.json({ payments: await db.all(`
     SELECT p.*, b.company AS board_company, b.area, b.city FROM payments p
     JOIN boards b ON b.id = p.board_id WHERE p.owner_id = ? ORDER BY p.created_at DESC
-  `).all(req.user.uid) });
+  `, req.user.uid) });
 });
 
 // ---------- Admin ----------
-app.get('/api/admin/stats', auth, requireAdmin, (req, res) => {
-  const one = (sql, ...p) => db.prepare(sql).get(...p);
+app.get('/api/admin/stats', auth, requireAdmin, async (req, res) => {
+  const one = async (sql) => (await db.get(sql)) || {};
+  const [uT, uA, uO, uS, bT, bA, bP, bS, kT, kP, kD, kR, kC, lR, iT, iN] = await Promise.all([
+    one('SELECT CAST(COUNT(*) AS INTEGER) c FROM users'),
+    one(`SELECT CAST(COUNT(*) AS INTEGER) c FROM users WHERE role='advertiser'`),
+    one(`SELECT CAST(COUNT(*) AS INTEGER) c FROM users WHERE role='owner'`),
+    one('SELECT CAST(COUNT(*) AS INTEGER) c FROM users WHERE is_active=0'),
+    one('SELECT CAST(COUNT(*) AS INTEGER) c FROM boards'),
+    one(`SELECT CAST(COUNT(*) AS INTEGER) c FROM boards WHERE status='active'`),
+    one(`SELECT CAST(COUNT(*) AS INTEGER) c FROM boards WHERE status='pending_payment'`),
+    one(`SELECT CAST(COUNT(*) AS INTEGER) c FROM boards WHERE status='suspended'`),
+    one('SELECT CAST(COUNT(*) AS INTEGER) c FROM bookings'),
+    one(`SELECT CAST(COUNT(*) AS INTEGER) c FROM bookings WHERE status='pending'`),
+    one(`SELECT CAST(COUNT(*) AS INTEGER) c FROM bookings WHERE status='paid'`),
+    one(`SELECT CAST(COALESCE(SUM(amount),0) AS INTEGER) s FROM bookings WHERE status='paid'`),
+    one(`SELECT CAST(COALESCE(SUM(bp.amount * bk.commission_percent / 100),0) AS INTEGER) s
+         FROM booking_payments bp JOIN bookings bk ON bk.id = bp.booking_id WHERE bp.status = 'paid'`),
+    one(`SELECT CAST(COALESCE(SUM(amount),0) AS INTEGER) s FROM payments WHERE status='paid'`),
+    one('SELECT CAST(COUNT(*) AS INTEGER) c FROM inquiries'),
+    one(`SELECT CAST(COUNT(*) AS INTEGER) c FROM inquiries WHERE status='new'`),
+  ]);
   res.json({
-    users: {
-      total: one('SELECT COUNT(*) c FROM users').c,
-      advertisers: one(`SELECT COUNT(*) c FROM users WHERE role='advertiser'`).c,
-      owners: one(`SELECT COUNT(*) c FROM users WHERE role='owner'`).c,
-      suspended: one('SELECT COUNT(*) c FROM users WHERE is_active=0').c,
-    },
-    boards: {
-      total: one('SELECT COUNT(*) c FROM boards').c,
-      active: one(`SELECT COUNT(*) c FROM boards WHERE status='active'`).c,
-      pendingPayment: one(`SELECT COUNT(*) c FROM boards WHERE status='pending_payment'`).c,
-      suspended: one(`SELECT COUNT(*) c FROM boards WHERE status='suspended'`).c,
-    },
-    bookings: {
-      total: one('SELECT COUNT(*) c FROM bookings').c,
-      pending: one(`SELECT COUNT(*) c FROM bookings WHERE status='pending'`).c,
-      paid: one(`SELECT COUNT(*) c FROM bookings WHERE status='paid'`).c,
-      bookingRevenue: one(`SELECT COALESCE(SUM(amount),0) s FROM bookings WHERE status='paid'`).s,
-      commissionEarned: one(`
-        SELECT COALESCE(SUM(bp.amount * bk.commission_percent / 100),0) s
-        FROM booking_payments bp JOIN bookings bk ON bk.id = bp.booking_id
-        WHERE bp.status = 'paid'
-      `).s,
-    },
-    listingRevenue: one(`SELECT COALESCE(SUM(amount),0) s FROM payments WHERE status='paid'`).s,
-    inquiries: {
-      total: one('SELECT COUNT(*) c FROM inquiries').c,
-      new: one(`SELECT COUNT(*) c FROM inquiries WHERE status='new'`).c,
-    },
+    users: { total: uT.c, advertisers: uA.c, owners: uO.c, suspended: uS.c },
+    boards: { total: bT.c, active: bA.c, pendingPayment: bP.c, suspended: bS.c },
+    bookings: { total: kT.c, pending: kP.c, paid: kD.c, bookingRevenue: kR.s, commissionEarned: kC.s },
+    listingRevenue: lR.s,
+    inquiries: { total: iT.c, new: iN.c },
   });
 });
 
-app.get('/api/admin/users', auth, requireAdmin, (req, res) => {
-  res.json({ users: db.prepare(`
+app.get('/api/admin/users', auth, requireAdmin, async (req, res) => {
+  res.json({ users: await db.all(`
     SELECT u.id, u.name, u.email, u.role, u.company, u.phone, u.is_active, u.is_admin,
            u.subaccount_code IS NOT NULL AS has_payout, u.created_at,
            (SELECT COUNT(*) FROM boards b WHERE b.owner_id = u.id) AS board_count
     FROM users u ORDER BY u.created_at DESC
-  `).all() });
+  `) });
 });
 
-app.patch('/api/admin/users/:id', auth, requireAdmin, (req, res) => {
+app.patch('/api/admin/users/:id', auth, requireAdmin, async (req, res) => {
   const { isActive } = req.body || {};
   if (typeof isActive !== 'boolean' && isActive !== 0 && isActive !== 1) {
     return res.status(400).json({ error: 'isActive boolean required' });
   }
   if (Number(req.params.id) === req.user.id) return res.status(400).json({ error: 'Cannot suspend yourself' });
-  db.prepare('UPDATE users SET is_active = ? WHERE id = ?').run(isActive ? 1 : 0, req.params.id);
+  await db.run('UPDATE users SET is_active = ? WHERE id = ?', isActive ? 1 : 0, req.params.id);
   res.json({ ok: true });
 });
 
-app.get('/api/admin/boards', auth, requireAdmin, (req, res) => {
-  res.json({ boards: db.prepare(`
+app.get('/api/admin/boards', auth, requireAdmin, async (req, res) => {
+  res.json({ boards: await db.all(`
     SELECT b.*, u.email AS owner_email, u.name AS owner_name, u.company AS owner_company
     FROM boards b JOIN users u ON u.id = b.owner_id ORDER BY b.created_at DESC
-  `).all() });
+  `) });
 });
 
-app.patch('/api/admin/boards/:id', auth, requireAdmin, (req, res) => {
+app.patch('/api/admin/boards/:id', auth, requireAdmin, async (req, res) => {
   const { status } = req.body || {};
   if (!['active', 'suspended', 'pending_payment'].includes(status)) {
     return res.status(400).json({ error: 'Invalid status' });
   }
-  db.prepare(`UPDATE boards SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, req.params.id);
+  await db.run(`UPDATE boards SET status = ?, updated_at = datetime('now') WHERE id = ?`, status, req.params.id);
   res.json({ ok: true });
 });
 
-app.delete('/api/admin/boards/:id', auth, requireAdmin, (req, res) => {
-  db.prepare('DELETE FROM boards WHERE id = ?').run(req.params.id);
+app.delete('/api/admin/boards/:id', auth, requireAdmin, async (req, res) => {
+  await db.run('DELETE FROM boards WHERE id = ?', req.params.id);
   res.json({ ok: true });
 });
 
-app.get('/api/admin/bookings', auth, requireAdmin, (req, res) => {
-  res.json({ bookings: db.prepare(`
+app.get('/api/admin/bookings', auth, requireAdmin, async (req, res) => {
+  res.json({ bookings: await db.all(`
     SELECT bk.*, b.company AS board_company, b.area, b.city, b.size,
            u.name AS advertiser_name, u.email AS advertiser_email, o.company AS owner_company
     FROM bookings bk
@@ -706,42 +689,41 @@ app.get('/api/admin/bookings', auth, requireAdmin, (req, res) => {
     JOIN users u ON u.id = bk.advertiser_id
     JOIN users o ON o.id = b.owner_id
     ORDER BY bk.created_at DESC
-  `).all() });
+  `) });
 });
 
-app.patch('/api/admin/bookings/:id', auth, requireAdmin, (req, res) => {
+app.patch('/api/admin/bookings/:id', auth, requireAdmin, async (req, res) => {
   const { action } = req.body || {};
   if (action !== 'cancel') return res.status(400).json({ error: 'Only cancel is supported' });
-  db.prepare(`UPDATE bookings SET status='cancelled', updated_at=datetime('now') WHERE id=? AND status != 'paid'`)
-    .run(req.params.id);
+  await db.run(`UPDATE bookings SET status='cancelled', updated_at=datetime('now') WHERE id=? AND status != 'paid'`, req.params.id);
   res.json({ ok: true });
 });
 
-app.get('/api/admin/transactions', auth, requireAdmin, (req, res) => {
-  const listing = db.prepare(`
+app.get('/api/admin/transactions', auth, requireAdmin, async (req, res) => {
+  const listing = await db.all(`
     SELECT p.reference, p.amount, p.commission_amount, p.currency, p.status, p.channel, p.paid_at, p.created_at,
            'listing' AS kind, b.company AS description, u.email AS payer
     FROM payments p JOIN boards b ON b.id = p.board_id JOIN users u ON u.id = p.owner_id
-  `).all();
-  const booking = db.prepare(`
+  `);
+  const booking = await db.all(`
     SELECT bp.reference, bp.amount, bp.currency, bp.status, bp.channel, bp.paid_at, bp.created_at,
            'booking' AS kind, CONCAT(b.company, ' · ', b.area, ', ', b.city) AS description, bp.email AS payer
     FROM booking_payments bp JOIN bookings bk ON bk.id = bp.booking_id JOIN boards b ON b.id = bk.board_id
-  `).all();
+  `);
   res.json({ transactions: [...listing, ...booking].sort((a, b) => b.created_at.localeCompare(a.created_at)) });
 });
 
-app.get('/api/admin/inquiries', auth, requireAdmin, (req, res) => {
-  res.json({ inquiries: db.prepare(`
+app.get('/api/admin/inquiries', auth, requireAdmin, async (req, res) => {
+  res.json({ inquiries: await db.all(`
     SELECT i.*, b.company AS board_company, b.area, b.city, u.email AS advertiser_email
     FROM inquiries i JOIN boards b ON b.id = i.board_id LEFT JOIN users u ON u.id = i.advertiser_id
     ORDER BY i.created_at DESC
-  `).all() });
+  `) });
 });
 
 // ---------- API docs ----------
-app.get('/api/openapi.json', (req, res) => res.json(openapi));
-app.get('/api/docs', (req, res) => {
+app.get('/api/openapi.json', async (req, res) => res.json(openapi));
+app.get('/api/docs', async (req, res) => {
   res.type('html').send(`<!doctype html><html><head><title>Media Space API Docs</title>
 <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
 </head><body><div id="ui"></div>
@@ -753,6 +735,6 @@ app.get('/api/docs', (req, res) => {
 // ---------- Static frontend (production) ----------
 const dist = path.join(__dirname, '..', 'dist');
 app.use(express.static(dist));
-app.get(/^(?!\/api).*/, (req, res) => res.sendFile(path.join(dist, 'index.html')));
+app.get(/^(?!\/api).*/, async (req, res) => res.sendFile(path.join(dist, 'index.html')));
 
 app.listen(PORT, () => console.log(`[api] Media Space API on http://localhost:${PORT}`));

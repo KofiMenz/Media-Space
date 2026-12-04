@@ -15,7 +15,7 @@ A Ghanaian billboard marketplace by **MindsEYE Cr8tive Limited** — advertisers
 ## Tech stack
 
 - **Frontend:** React 19, Vite, plain CSS
-- **Backend:** Node.js, Express, SQLite (`node:sqlite` — zero native deps)
+- **Backend:** Node.js, Express, Postgres (SQLite fallback for local dev)
 - **Auth:** bcrypt + JWT
 - **Payments:** Paystack (cards + MTN MoMo, Vodafone Cash, AirtelTGo; mock mode without keys)
 
@@ -44,6 +44,7 @@ LISTING_FEE_GHS=50
 LISTING_FEE_COMMISSION_PERCENT=10
 COMMISSION_PERCENT=15
 JWT_SECRET=long-random-string
+DATABASE_URL=postgresql://user:pass@host/db?sslmode=require   # persistent Postgres (Neon/Supabase/Render)
 ```
 
 Demo logins: `demo@mediaspace.gh / password123` (owner) · `advertiser@mediaspace.gh / advertiser123` · `admin@mediaspace.gh / admin123`

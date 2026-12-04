@@ -6,188 +6,370 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'media-space.db');
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const USE_PG = !!DATABASE_URL;
 
-export const db = new DatabaseSync(DB_PATH);
+// ---------- Driver setup ----------
+// Unified async interface: db.get / db.all / db.run
+//   get(sql, ...params) -> first row | undefined
+//   all(sql, ...params) -> rows array
+//   run(sql, ...params) -> { lastInsertRowid?, changes }
+// Queries are written in SQLite dialect; the Postgres path translates
+// placeholders, datetime('now') and LIKE on the fly.
 
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
+let lite = null;
+let pg = null;
 
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('advertiser', 'owner')),
-    company TEXT,
-    phone TEXT,
-    subaccount_code TEXT,
-    is_admin INTEGER NOT NULL DEFAULT 0,
-    is_active INTEGER NOT NULL DEFAULT 1,
-    terms_accepted_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS boards (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    company TEXT NOT NULL,
-    contact_name TEXT NOT NULL,
-    phone TEXT NOT NULL,
-    whatsapp TEXT,
-    email TEXT NOT NULL,
-    city TEXT NOT NULL,
-    area TEXT NOT NULL,
-    type TEXT NOT NULL CHECK (type IN ('static','digital','mobile','banner')),
-    size TEXT NOT NULL,
-    impressions INTEGER NOT NULL DEFAULT 0,
-    price INTEGER NOT NULL,
-    period TEXT NOT NULL DEFAULT 'per month',
-    available_from TEXT,
-    description TEXT,
-    image TEXT,
-    lat REAL,
-    lng REAL,
-    featured INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment','active','suspended')),
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE INDEX IF NOT EXISTS idx_boards_city ON boards(city);
-  CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_id);
-
-  CREATE TABLE IF NOT EXISTS payments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    reference TEXT NOT NULL UNIQUE,
-    board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-    owner_id INTEGER NOT NULL REFERENCES users(id),
-    email TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    fee_amount INTEGER,
-    commission_amount INTEGER,
-    currency TEXT NOT NULL DEFAULT 'GHS',
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
-    channel TEXT,
-    paid_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS inquiries (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-    advertiser_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL,
-    phone TEXT,
-    message TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','read','archived')),
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE INDEX IF NOT EXISTS idx_inquiries_board ON inquiries(board_id);
-
-  CREATE TABLE IF NOT EXISTS bookings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-    advertiser_id INTEGER NOT NULL REFERENCES users(id),
-    start_date TEXT NOT NULL,
-    end_date TEXT NOT NULL,
-    months REAL NOT NULL,
-    amount INTEGER NOT NULL,
-    commission_percent REAL NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','paid','cancelled')),
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE INDEX IF NOT EXISTS idx_bookings_board ON bookings(board_id);
-  CREATE INDEX IF NOT EXISTS idx_bookings_advertiser ON bookings(advertiser_id);
-
-  CREATE TABLE IF NOT EXISTS listing_intents (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    reference TEXT NOT NULL UNIQUE,
-    owner_id INTEGER NOT NULL REFERENCES users(id),
-    email TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    fee_amount INTEGER,
-    commission_amount INTEGER,
-    payload TEXT NOT NULL,
-    board_id INTEGER REFERENCES boards(id) ON DELETE SET NULL,
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
-    channel TEXT,
-    paid_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS booking_payments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    reference TEXT NOT NULL UNIQUE,
-    booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
-    payer_id INTEGER NOT NULL REFERENCES users(id),
-    email TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    currency TEXT NOT NULL DEFAULT 'GHS',
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
-    channel TEXT,
-    paid_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-`);
-
-// Migration: add status column to boards created before payments existed
-const boardCols = db.prepare(`PRAGMA table_info(boards)`).all().map((c) => c.name);
-if (!boardCols.includes('status')) {
-  db.exec(`ALTER TABLE boards ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`);
+if (USE_PG) {
+  const { default: postgres } = await import('postgres');
+  pg = postgres(DATABASE_URL, {
+    max: 10,
+    ssl: /localhost|127\.0\.0\.1/.test(DATABASE_URL) ? false : 'require',
+    // Return int8 (COUNT, ids) as JS numbers — avoids BigInt JSON crashes
+    types: { int8: (x) => Number(x) },
+  });
+} else {
+  lite = new DatabaseSync(DB_PATH);
 }
-const userCols = db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name);
-if (!userCols.includes('subaccount_code')) {
-  db.exec(`ALTER TABLE users ADD COLUMN subaccount_code TEXT`);
-}
-if (!userCols.includes('is_admin')) {
-  db.exec(`ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`);
-}
-if (!userCols.includes('is_active')) {
-  db.exec(`ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
-}
-if (!userCols.includes('terms_accepted_at')) {
-  db.exec(`ALTER TABLE users ADD COLUMN terms_accepted_at TEXT`);
-}
-// Migration: GPS coordinates on boards
-const boardColsNow = db.prepare(`PRAGMA table_info(boards)`).all().map((c) => c.name);
-if (!boardColsNow.includes('lat')) db.exec(`ALTER TABLE boards ADD COLUMN lat REAL`);
-if (!boardColsNow.includes('lng')) db.exec(`ALTER TABLE boards ADD COLUMN lng REAL`);
 
-// Migration: fee/commission breakdown on payments
-const payCols = db.prepare(`PRAGMA table_info(payments)`).all().map((c) => c.name);
-if (!payCols.includes('fee_amount')) db.exec(`ALTER TABLE payments ADD COLUMN fee_amount INTEGER`);
-if (!payCols.includes('commission_amount')) db.exec(`ALTER TABLE payments ADD COLUMN commission_amount INTEGER`);
-
-// Backfill coordinates for known city|area combos
-{
-  const upd = db.prepare('UPDATE boards SET lat = ?, lng = ? WHERE city = ? AND area = ? AND lat IS NULL');
-  for (const [key, [lat, lng]] of Object.entries(AREA_COORDS)) {
-    const [city, area] = key.split('|');
-    upd.run(lat, lng, city, area);
-  }
+// Translate SQLite-isms to Postgres
+function toPg(text) {
+  return text
+    .replace(/datetime\('now'\)/g, "to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')")
+    .replace(/\bLIKE\b/g, 'ILIKE');
 }
-db.prepare(`UPDATE users SET is_admin = 1 WHERE email = 'admin@mediaspace.gh'`).run();
+function bind(text, params) {
+  let i = 0;
+  return [toPg(text).replace(/\?/g, () => `$${++i}`), params];
+}
+
+export const db = {
+  async get(q, ...p) {
+    if (USE_PG) {
+      const [text, params] = bind(q, p);
+      const rows = await pg.unsafe(text, params);
+      return rows[0];
+    }
+    return lite.prepare(q).get(...p);
+  },
+  async all(q, ...p) {
+    if (USE_PG) {
+      const [text, params] = bind(q, p);
+      return pg.unsafe(text, params);
+    }
+    return lite.prepare(q).all(...p);
+  },
+  async run(q, ...p) {
+    if (USE_PG) {
+      let [text, params] = bind(q, p);
+      const isInsert = /^\s*insert/i.test(text) && !/returning/i.test(text);
+      if (isInsert) text += ' RETURNING id';
+      const rows = await pg.unsafe(text, params);
+      return { lastInsertRowid: isInsert ? rows[0]?.id : undefined, changes: rows.count ?? rows.length };
+    }
+    return lite.prepare(q).run(...p);
+  },
+};
+
+// ---------- Schema ----------
+const TS_DEFAULT_SQLITE = `datetime('now')`;
+const TS_DEFAULT_PG = `to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')`;
+
+async function initPg() {
+  const stmts = [
+    `CREATE TABLE IF NOT EXISTS users (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('advertiser', 'owner')),
+      company TEXT,
+      phone TEXT,
+      subaccount_code TEXT,
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      terms_accepted_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG})
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower ON users (lower(email))`,
+    `CREATE TABLE IF NOT EXISTS boards (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      company TEXT NOT NULL,
+      contact_name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      whatsapp TEXT,
+      email TEXT NOT NULL,
+      city TEXT NOT NULL,
+      area TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('static','digital','mobile','banner')),
+      size TEXT NOT NULL,
+      impressions INTEGER NOT NULL DEFAULT 0,
+      price INTEGER NOT NULL,
+      period TEXT NOT NULL DEFAULT 'per month',
+      available_from TEXT,
+      description TEXT,
+      image TEXT,
+      lat DOUBLE PRECISION,
+      lng DOUBLE PRECISION,
+      featured INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment','active','suspended')),
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG}),
+      updated_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG})
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_boards_city ON boards(city)`,
+    `CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_id)`,
+    `CREATE TABLE IF NOT EXISTS payments (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      reference TEXT NOT NULL UNIQUE,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      owner_id INTEGER NOT NULL REFERENCES users(id),
+      email TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      fee_amount INTEGER,
+      commission_amount INTEGER,
+      currency TEXT NOT NULL DEFAULT 'GHS',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
+      channel TEXT,
+      paid_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG})
+    )`,
+    `CREATE TABLE IF NOT EXISTS inquiries (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      advertiser_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      phone TEXT,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','read','archived')),
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG})
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_inquiries_board ON inquiries(board_id)`,
+    `CREATE TABLE IF NOT EXISTS bookings (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      advertiser_id INTEGER NOT NULL REFERENCES users(id),
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      months DOUBLE PRECISION NOT NULL,
+      amount INTEGER NOT NULL,
+      commission_percent DOUBLE PRECISION NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','paid','cancelled')),
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG}),
+      updated_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG})
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_bookings_board ON bookings(board_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_bookings_advertiser ON bookings(advertiser_id)`,
+    `CREATE TABLE IF NOT EXISTS listing_intents (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      reference TEXT NOT NULL UNIQUE,
+      owner_id INTEGER NOT NULL REFERENCES users(id),
+      email TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      fee_amount INTEGER,
+      commission_amount INTEGER,
+      payload TEXT NOT NULL,
+      board_id INTEGER REFERENCES boards(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
+      channel TEXT,
+      paid_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG})
+    )`,
+    `CREATE TABLE IF NOT EXISTS booking_payments (
+      id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      reference TEXT NOT NULL UNIQUE,
+      booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      payer_id INTEGER NOT NULL REFERENCES users(id),
+      email TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'GHS',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
+      channel TEXT,
+      paid_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_PG})
+    )`,
+    // Column-level safety for databases created before later migrations
+    `ALTER TABLE boards ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending_payment'`,
+    `ALTER TABLE boards ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION`,
+    `ALTER TABLE boards ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION`,
+    `ALTER TABLE boards ADD COLUMN IF NOT EXISTS featured INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS subaccount_code TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active INTEGER NOT NULL DEFAULT 1`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TEXT`,
+    `ALTER TABLE payments ADD COLUMN IF NOT EXISTS fee_amount INTEGER`,
+    `ALTER TABLE payments ADD COLUMN IF NOT EXISTS commission_amount INTEGER`,
+  ];
+  for (const s of stmts) await pg.unsafe(s);
+}
+
+function initLite() {
+  lite.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('advertiser', 'owner')),
+      company TEXT,
+      phone TEXT,
+      subaccount_code TEXT,
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      terms_accepted_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE})
+    );
+
+    CREATE TABLE IF NOT EXISTS boards (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      company TEXT NOT NULL,
+      contact_name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      whatsapp TEXT,
+      email TEXT NOT NULL,
+      city TEXT NOT NULL,
+      area TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('static','digital','mobile','banner')),
+      size TEXT NOT NULL,
+      impressions INTEGER NOT NULL DEFAULT 0,
+      price INTEGER NOT NULL,
+      period TEXT NOT NULL DEFAULT 'per month',
+      available_from TEXT,
+      description TEXT,
+      image TEXT,
+      lat REAL,
+      lng REAL,
+      featured INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment','active','suspended')),
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE}),
+      updated_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE})
+    );
+    CREATE INDEX IF NOT EXISTS idx_boards_city ON boards(city);
+    CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_id);
+
+    CREATE TABLE IF NOT EXISTS payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reference TEXT NOT NULL UNIQUE,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      owner_id INTEGER NOT NULL REFERENCES users(id),
+      email TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      fee_amount INTEGER,
+      commission_amount INTEGER,
+      currency TEXT NOT NULL DEFAULT 'GHS',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
+      channel TEXT,
+      paid_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE})
+    );
+
+    CREATE TABLE IF NOT EXISTS inquiries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      advertiser_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      phone TEXT,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','read','archived')),
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE})
+    );
+    CREATE INDEX IF NOT EXISTS idx_inquiries_board ON inquiries(board_id);
+
+    CREATE TABLE IF NOT EXISTS bookings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      advertiser_id INTEGER NOT NULL REFERENCES users(id),
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      months REAL NOT NULL,
+      amount INTEGER NOT NULL,
+      commission_percent REAL NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','paid','cancelled')),
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE}),
+      updated_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE})
+    );
+    CREATE INDEX IF NOT EXISTS idx_bookings_board ON bookings(board_id);
+    CREATE INDEX IF NOT EXISTS idx_bookings_advertiser ON bookings(advertiser_id);
+
+    CREATE TABLE IF NOT EXISTS listing_intents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reference TEXT NOT NULL UNIQUE,
+      owner_id INTEGER NOT NULL REFERENCES users(id),
+      email TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      fee_amount INTEGER,
+      commission_amount INTEGER,
+      payload TEXT NOT NULL,
+      board_id INTEGER REFERENCES boards(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
+      channel TEXT,
+      paid_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE})
+    );
+
+    CREATE TABLE IF NOT EXISTS booking_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reference TEXT NOT NULL UNIQUE,
+      booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      payer_id INTEGER NOT NULL REFERENCES users(id),
+      email TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'GHS',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
+      channel TEXT,
+      paid_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (${TS_DEFAULT_SQLITE})
+    );
+  `);
+
+  // Migrations for databases created before later columns existed
+  const cols = async (table) => (await db.all(`PRAGMA table_info(${table})`)).map((c) => c.name);
+  const addCol = async (table, col, ddl) => {
+    if (!(await cols(table)).includes(col)) lite.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  };
+  return (async () => {
+    await addCol('boards', 'status', `status TEXT NOT NULL DEFAULT 'active'`);
+    await addCol('users', 'subaccount_code', 'subaccount_code TEXT');
+    await addCol('users', 'is_admin', 'is_admin INTEGER NOT NULL DEFAULT 0');
+    await addCol('users', 'is_active', 'is_active INTEGER NOT NULL DEFAULT 1');
+    await addCol('users', 'terms_accepted_at', 'terms_accepted_at TEXT');
+    await addCol('boards', 'lat', 'lat REAL');
+    await addCol('boards', 'lng', 'lng REAL');
+    await addCol('payments', 'fee_amount', 'fee_amount INTEGER');
+    await addCol('payments', 'commission_amount', 'commission_amount INTEGER');
+  })();
+}
 
 // ---------- Seed ----------
-const userCount = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
-if (userCount === 0) {
-  const insUser = db.prepare(
-    'INSERT INTO users (name, email, password_hash, role, company, phone) VALUES (?,?,?,?,?,?)'
-  );
-  const demoHash = bcrypt.hashSync('password123', 10);
-  const demo = insUser.run('Demo Billboard Co.', 'demo@mediaspace.gh', demoHash, 'owner', 'Demo Billboard Co.', '+233 24 000 0000');
-  insUser.run('MediaSpace Admin', 'admin@mediaspace.gh', bcrypt.hashSync('admin123', 10), 'owner', 'MindsEYE Cr8tive Limited', '+233 30 000 0000');
-  insUser.run('Kofi Advertiser', 'advertiser@mediaspace.gh', bcrypt.hashSync('advertiser123', 10), 'advertiser', null, null);
+async function seed() {
+  const { c } = (await db.get('SELECT COUNT(*) AS c FROM users')) || {};
+  if (Number(c) !== 0) return;
 
-  const insBoard = db.prepare(`
-    INSERT INTO boards (owner_id, company, contact_name, phone, whatsapp, email, city, area, type,
-      size, impressions, price, period, available_from, description, image, featured, status)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-  `);
+  const demoHash = bcrypt.hashSync('password123', 10);
+  const demo = await db.run(
+    'INSERT INTO users (name, email, password_hash, role, company, phone) VALUES (?,?,?,?,?,?)',
+    'Demo Billboard Co.', 'demo@mediaspace.gh', demoHash, 'owner', 'Demo Billboard Co.', '+233 24 000 0000'
+  );
+  await db.run(
+    'INSERT INTO users (name, email, password_hash, role, company, phone) VALUES (?,?,?,?,?,?)',
+    'MediaSpace Admin', 'admin@mediaspace.gh', bcrypt.hashSync('admin123', 10), 'owner', 'MindsEYE Cr8tive Limited', '+233 30 000 0000'
+  );
+  await db.run(
+    'INSERT INTO users (name, email, password_hash, role, company, phone) VALUES (?,?,?,?,?,?)',
+    'Kofi Advertiser', 'advertiser@mediaspace.gh', bcrypt.hashSync('advertiser123', 10), 'advertiser', null, null
+  );
+
   for (const b of SEED_BILLBOARDS) {
-    insBoard.run(
+    await db.run(
+      `INSERT INTO boards (owner_id, company, contact_name, phone, whatsapp, email, city, area, type,
+        size, impressions, price, period, available_from, description, image, featured, status)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       demo.lastInsertRowid, b.company, b.contactName, b.phone, b.whatsapp, b.email,
       b.city, b.area, b.type, b.size, b.impressions, b.price, b.period,
       b.availableFrom || null, b.description, b.image || null, b.featured ? 1 : 0, 'active'
@@ -195,3 +377,24 @@ if (userCount === 0) {
   }
   console.log(`[db] seeded ${SEED_BILLBOARDS.length} boards, demo login: demo@mediaspace.gh / password123`);
 }
+
+async function postSeed() {
+  // Backfill coordinates for known city|area combos
+  for (const [key, [lat, lng]] of Object.entries(AREA_COORDS)) {
+    const [city, area] = key.split('|');
+    await db.run('UPDATE boards SET lat = ?, lng = ? WHERE city = ? AND area = ? AND lat IS NULL', lat, lng, city, area);
+  }
+  await db.run(`UPDATE users SET is_admin = 1 WHERE email = 'admin@mediaspace.gh'`);
+}
+
+// ---------- Init ----------
+if (USE_PG) {
+  await initPg();
+  console.log('[db] connected to Postgres');
+} else {
+  const mig = initLite();
+  await mig;
+  // Coordinate backfill needs db ready
+}
+await seed();
+await postSeed();
