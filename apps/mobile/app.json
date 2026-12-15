@@ -14,7 +14,8 @@
         "NSLocationWhenInUseUsageDescription": "Media Space uses your location so billboard owners can pin the exact GPS coordinates of their boards.",
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": false
-        }
+        },
+        "ITSAppUsesNonExemptEncryption": false
       }
     },
     "android": {
