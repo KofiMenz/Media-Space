@@ -734,6 +734,10 @@ app.get('/api/docs', async (req, res) => {
 });
 
 // ---------- Static frontend (production) ----------
+// Board photography lives in public/boards (also copied into dist on build).
+// Serve it directly so images work even when dist/ hasn't been built.
+app.use('/boards', express.static(path.join(__dirname, '..', 'public', 'boards')));
+
 const dist = path.join(__dirname, '..', 'dist');
 app.use(express.static(dist));
 app.get(/^(?!\/api).*/, async (req, res) => {
