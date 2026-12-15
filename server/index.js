@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { db } from './db.js';
 import { openapi } from './openapi.js';
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 try { process.loadEnvFile?.(); } catch { /* no .env */ }
@@ -735,6 +736,17 @@ app.get('/api/docs', async (req, res) => {
 // ---------- Static frontend (production) ----------
 const dist = path.join(__dirname, '..', 'dist');
 app.use(express.static(dist));
-app.get(/^(?!\/api).*/, async (req, res) => res.sendFile(path.join(dist, 'index.html')));
+app.get(/^(?!\/api).*/, async (req, res) => {
+  const indexHtml = path.join(dist, 'index.html');
+  if (fs.existsSync(indexHtml)) return res.sendFile(indexHtml);
+  res.status(404).json({ error: 'Not found' });
+});
 
-app.listen(PORT, () => console.log(`[api] Media Space API on http://localhost:${PORT}`));
+// Only start the HTTP listener when run directly (`node server/index.js`).
+// When imported as a serverless function handler the app is exported as-is.
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  app.listen(PORT, () => console.log(`[api] Media Space API on http://localhost:${PORT}`));
+}
+
+export default app;
