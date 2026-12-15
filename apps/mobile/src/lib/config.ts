@@ -1,4 +1,5 @@
 import Constants from 'expo-constants';
+import * as Device from 'expo-device';
 import { Platform } from 'react-native';
 
 /**
@@ -11,7 +12,15 @@ import { Platform } from 'react-native';
  */
 function resolveApiUrl(): string {
   const env = process.env.EXPO_PUBLIC_API_URL;
-  if (env) return env.replace(/\/+$/, '');
+  if (env) {
+    const url = env.replace(/\/+$/, '');
+    // Android emulators can't reach the host's localhost — use the emulator alias.
+    if (Platform.OS === 'android' && !Device.isDevice &&
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(url)) {
+      return url.replace(/\/\/(localhost|127\.0\.0\.1)/, '//10.0.2.2');
+    }
+    return url;
+  }
 
   const host = Constants.expoConfig?.hostUri?.split(':')[0];
   if (host) return `http://${host}:4000`;
