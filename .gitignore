@@ -29,3 +29,6 @@ server/media-space.db
 server/media-space.db-*
 
 .env
+
+# env files
+.env

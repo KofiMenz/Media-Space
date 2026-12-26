@@ -49,6 +49,10 @@ DATABASE_URL=postgresql://user:pass@host/db?sslmode=require   # persistent Postg
 
 Demo logins: `demo@mediaspace.gh / password123` (owner) · `advertiser@mediaspace.gh / advertiser123` · `admin@mediaspace.gh / admin123`
 
+## Mobile app
+
+A React Native (Expo) + TypeScript mobile client lives in [`apps/mobile`](apps/mobile) — see its README for setup, build and deployment instructions. It connects to the same API and preserves all backend functionality.
+
 ## API
 
 - `GET /api/boards` — public listings (city/area/type/maxPrice/q/sort filters)
